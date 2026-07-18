@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.18)
+
+set(PORTABLE_BACKEND "CPU" CACHE STRING "Backend: CPU, CUDA, or HIP")
+set_property(CACHE PORTABLE_BACKEND PROPERTY STRINGS CPU CUDA HIP)
+
+if(PORTABLE_BACKEND STREQUAL "CUDA")
+    project(portable LANGUAGES CXX CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+elseif(PORTABLE_BACKEND STREQUAL "HIP")
+    project(portable LANGUAGES CXX HIP)
+    set(CMAKE_HIP_STANDARD 17)
+    set(CMAKE_HIP_STANDARD_REQUIRED ON)
+else()
+    project(portable LANGUAGES CXX)
+    find_package(OpenMP REQUIRED)
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+option(PORTABLE_BUILD_EXAMPLES "Build the example programs" ON)
+if(PORTABLE_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()
