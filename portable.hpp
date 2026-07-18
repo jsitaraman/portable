@@ -469,6 +469,15 @@ inline void parallel_fill(T* d, T val, int N) {
     device_fence();
 }
 
+// Async variant for hot paths (e.g. per-assembly RHS zeroing): enqueues on
+// the default stream with NO fence. Later kernels on the same stream are
+// ordered after it automatically; only host reads need an explicit
+// device_fence() first.
+template<typename T>
+inline void parallel_fill_async(T* d, T val, int N) {
+    parallel_for("fill_async", N, DEVICE_LAMBDA(int i) { d[i] = val; });
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 //  Reductions — parallel_reduce_{sum,min,max}
 //
@@ -523,34 +532,28 @@ __global__ void _reduce_max_kernel(int N, F f, double* partial) {
 }
 
 namespace _portable_detail {
-    // Launch a reduction kernel and return the final scalar.
-    // nblk capped at 1024 so partial[] fits in a local vector; the kernel
-    // uses a grid-stride loop to handle N > 1024*256 correctly.
-    template<typename F, typename Kernel>
-    double reduce_gpu(int N, F f, Kernel k, double identity) {
-        if (N <= 0) return identity;
-        constexpr int BLK = 256;
-        const int nblk = std::min((N + BLK - 1) / BLK, 1024);
-        double* d_part;
-#if defined(BACKEND_CUDA)
-        GPU_CHECK(cudaMalloc(&d_part, (size_t)nblk * sizeof(double)));
-        k<<<nblk, BLK>>>(N, f, d_part);
-        GPU_CHECK(cudaDeviceSynchronize());
-#else
-        GPU_CHECK(hipMalloc(&d_part, (size_t)nblk * sizeof(double)));
-        k(nblk, BLK, N, f, d_part);      // called via lambda wrapper below
-        GPU_CHECK(hipDeviceSynchronize());
-#endif
-        std::vector<double> h(nblk);
-#if defined(BACKEND_CUDA)
-        GPU_CHECK(cudaMemcpy(h.data(), d_part, (size_t)nblk*sizeof(double), cudaMemcpyDeviceToHost));
-        cudaFree(d_part);
-#else
-        GPU_CHECK(hipMemcpy(h.data(), d_part, (size_t)nblk*sizeof(double), hipMemcpyDeviceToHost));
-        hipFree(d_part);
-#endif
-        // final accumulation on the host
-        return h[0];  // placeholder; see per-op wrappers below
+    // Persistent reduction workspace: one device partial buffer + one pinned
+    // host mirror, lazily grown, shared by all reductions (single instance
+    // across translation units — statics in an inline function). Deliberately
+    // never freed: it lives until process exit, and freeing device memory
+    // after CUDA teardown is undefined anyway. Eliminates the per-call
+    // cudaMalloc / cudaFree / alloc-sync that dominated reduction cost
+    // (measured 155 us/call -> see git log).
+    struct ReduceWorkspace {
+        double* d = nullptr;   // device partials
+        double* h = nullptr;   // pinned host mirror
+        int     cap = 0;
+    };
+    inline ReduceWorkspace& reduce_ws(int nblk) {
+        static ReduceWorkspace w;
+        if (nblk > w.cap) {
+            if (w.d) portable_free(w.d, DEVICE_MEM);
+            if (w.h) portable_free(w.h, PINNED_MEM);
+            w.d = portable_alloc<double>(nblk, DEVICE_MEM);
+            w.h = portable_alloc<double>(nblk, PINNED_MEM);
+            w.cap = nblk;
+        }
+        return w;
     }
 }
 
@@ -559,23 +562,17 @@ double parallel_reduce_sum(const char* /*tag*/, int N, F f) {
     if (N <= 0) return 0.0;
     constexpr int BLK = 256;
     const int nblk = std::min((N + BLK - 1) / BLK, 1024);
-    double* d_part;
+    auto& w = _portable_detail::reduce_ws(nblk);
 #if defined(BACKEND_CUDA)
-    GPU_CHECK(cudaMalloc(&d_part, (size_t)nblk * sizeof(double)));
-    _reduce_sum_kernel<<<nblk, BLK>>>(N, f, d_part);
-    GPU_CHECK(cudaDeviceSynchronize());
-    std::vector<double> h(nblk);
-    GPU_CHECK(cudaMemcpy(h.data(), d_part, (size_t)nblk*sizeof(double), cudaMemcpyDeviceToHost));
-    cudaFree(d_part);
+    _reduce_sum_kernel<<<nblk, BLK>>>(N, f, w.d);
+    // synchronous D2H on the default stream: orders after the kernel and
+    // surfaces any pending launch errors, no explicit device sync needed
+    GPU_CHECK(cudaMemcpy(w.h, w.d, (size_t)nblk*sizeof(double), cudaMemcpyDeviceToHost));
 #else
-    GPU_CHECK(hipMalloc(&d_part, (size_t)nblk * sizeof(double)));
-    hipLaunchKernelGGL(_reduce_sum_kernel<F>, dim3(nblk), dim3(BLK), 0, 0, N, f, d_part);
-    GPU_CHECK(hipDeviceSynchronize());
-    std::vector<double> h(nblk);
-    GPU_CHECK(hipMemcpy(h.data(), d_part, (size_t)nblk*sizeof(double), hipMemcpyDeviceToHost));
-    hipFree(d_part);
+    hipLaunchKernelGGL(_reduce_sum_kernel<F>, dim3(nblk), dim3(BLK), 0, 0, N, f, w.d);
+    GPU_CHECK(hipMemcpy(w.h, w.d, (size_t)nblk*sizeof(double), hipMemcpyDeviceToHost));
 #endif
-    double r = 0.0; for (auto v : h) r += v; return r;
+    double r = 0.0; for (int i = 0; i < nblk; ++i) r += w.h[i]; return r;
 }
 
 template<typename F>
@@ -583,23 +580,15 @@ double parallel_reduce_min(const char* /*tag*/, int N, F f) {
     if (N <= 0) return 1.0e300;
     constexpr int BLK = 256;
     const int nblk = std::min((N + BLK - 1) / BLK, 1024);
-    double* d_part;
+    auto& w = _portable_detail::reduce_ws(nblk);
 #if defined(BACKEND_CUDA)
-    GPU_CHECK(cudaMalloc(&d_part, (size_t)nblk * sizeof(double)));
-    _reduce_min_kernel<<<nblk, BLK>>>(N, f, d_part);
-    GPU_CHECK(cudaDeviceSynchronize());
-    std::vector<double> h(nblk);
-    GPU_CHECK(cudaMemcpy(h.data(), d_part, (size_t)nblk*sizeof(double), cudaMemcpyDeviceToHost));
-    cudaFree(d_part);
+    _reduce_min_kernel<<<nblk, BLK>>>(N, f, w.d);
+    GPU_CHECK(cudaMemcpy(w.h, w.d, (size_t)nblk*sizeof(double), cudaMemcpyDeviceToHost));
 #else
-    GPU_CHECK(hipMalloc(&d_part, (size_t)nblk * sizeof(double)));
-    hipLaunchKernelGGL(_reduce_min_kernel<F>, dim3(nblk), dim3(BLK), 0, 0, N, f, d_part);
-    GPU_CHECK(hipDeviceSynchronize());
-    std::vector<double> h(nblk);
-    GPU_CHECK(hipMemcpy(h.data(), d_part, (size_t)nblk*sizeof(double), hipMemcpyDeviceToHost));
-    hipFree(d_part);
+    hipLaunchKernelGGL(_reduce_min_kernel<F>, dim3(nblk), dim3(BLK), 0, 0, N, f, w.d);
+    GPU_CHECK(hipMemcpy(w.h, w.d, (size_t)nblk*sizeof(double), hipMemcpyDeviceToHost));
 #endif
-    double r = 1.0e300; for (auto v : h) r = std::min(r, v); return r;
+    double r = 1.0e300; for (int i = 0; i < nblk; ++i) r = std::min(r, w.h[i]); return r;
 }
 
 template<typename F>
@@ -607,23 +596,15 @@ double parallel_reduce_max(const char* /*tag*/, int N, F f) {
     if (N <= 0) return -1.0e300;
     constexpr int BLK = 256;
     const int nblk = std::min((N + BLK - 1) / BLK, 1024);
-    double* d_part;
+    auto& w = _portable_detail::reduce_ws(nblk);
 #if defined(BACKEND_CUDA)
-    GPU_CHECK(cudaMalloc(&d_part, (size_t)nblk * sizeof(double)));
-    _reduce_max_kernel<<<nblk, BLK>>>(N, f, d_part);
-    GPU_CHECK(cudaDeviceSynchronize());
-    std::vector<double> h(nblk);
-    GPU_CHECK(cudaMemcpy(h.data(), d_part, (size_t)nblk*sizeof(double), cudaMemcpyDeviceToHost));
-    cudaFree(d_part);
+    _reduce_max_kernel<<<nblk, BLK>>>(N, f, w.d);
+    GPU_CHECK(cudaMemcpy(w.h, w.d, (size_t)nblk*sizeof(double), cudaMemcpyDeviceToHost));
 #else
-    GPU_CHECK(hipMalloc(&d_part, (size_t)nblk * sizeof(double)));
-    hipLaunchKernelGGL(_reduce_max_kernel<F>, dim3(nblk), dim3(BLK), 0, 0, N, f, d_part);
-    GPU_CHECK(hipDeviceSynchronize());
-    std::vector<double> h(nblk);
-    GPU_CHECK(hipMemcpy(h.data(), d_part, (size_t)nblk*sizeof(double), hipMemcpyDeviceToHost));
-    hipFree(d_part);
+    hipLaunchKernelGGL(_reduce_max_kernel<F>, dim3(nblk), dim3(BLK), 0, 0, N, f, w.d);
+    GPU_CHECK(hipMemcpy(w.h, w.d, (size_t)nblk*sizeof(double), hipMemcpyDeviceToHost));
 #endif
-    double r = -1.0e300; for (auto v : h) r = std::max(r, v); return r;
+    double r = -1.0e300; for (int i = 0; i < nblk; ++i) r = std::max(r, w.h[i]); return r;
 }
 
 #else // CPU / OpenMP
