@@ -47,7 +47,7 @@ and on a GPU cluster tomorrow without a rewrite.
   automatic memory-space tracking, aimed at teams migrating from a
   similarly-shaped legacy execution-policy API. New projects should generally
   use `portable.hpp` directly.
-- **`examples/`** — six progressively larger, runnable programs covering
+- **`examples/`** — seven progressively larger, runnable programs covering
   every primitive needed for a CFD/FEA residual evaluation and Krylov solve:
 
   | Example | Demonstrates |
@@ -58,6 +58,7 @@ and on a GPU cluster tomorrow without a rewrite.
   | [`04_prefix_scan_csr_build`](examples/04_prefix_scan_csr_build) | `exclusive_scan` for sparsity-pattern assembly |
   | [`05_residual_poisson`](examples/05_residual_poisson) | fused SpMV + residual, `r = b - A*x` |
   | [`06_cg_solver`](examples/06_cg_solver) | a complete Conjugate Gradient Krylov solver |
+  | [`unstructured_fv_cfd_solver`](examples/unstructured_fv_cfd_solver) | a real Euler mesh solve: Roe-flux residual + matrix-free block-Jacobi implicit update, single- vs double-precision Jacobian storage |
 
 ## Building the examples
 
